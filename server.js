@@ -38,6 +38,9 @@ function readDB() {
 
 function writeDB(data) {
   fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
+  if (typeof syncDBToCloud === 'function') {
+    syncDBToCloud(data);
+  }
 }
 
 function cleanClientId(raw) {
@@ -83,6 +86,134 @@ function readSettings() {
 
 function writeSettings(settings) {
   fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2));
+}
+
+// ============================================================================
+// PERSISTÊNCIA PERMANENTE (NUNCA EXPIRA DOCUMENTOS NO RENDER)
+// ============================================================================
+let initialCloudSyncDone = false;
+
+async function cloudSaveFile(name, content) {
+  try {
+    const settings = readSettings();
+    if (!settings.googleScriptUrl || !settings.googleScriptUrl.startsWith('https://script.google.com')) {
+      return false;
+    }
+    const res = await fetch(settings.googleScriptUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'save_file',
+        name,
+        content
+      }),
+      redirect: 'follow'
+    });
+    const text = await res.text();
+    const parsed = JSON.parse(text);
+    return Boolean(parsed && parsed.ok);
+  } catch (e) {
+    return false;
+  }
+}
+
+async function cloudLoadFile(name) {
+  try {
+    const settings = readSettings();
+    if (!settings.googleScriptUrl || !settings.googleScriptUrl.startsWith('https://script.google.com')) {
+      return null;
+    }
+    const res = await fetch(settings.googleScriptUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'load_file',
+        name
+      }),
+      redirect: 'follow'
+    });
+    const text = await res.text();
+    const parsed = JSON.parse(text);
+    if (parsed && parsed.ok && parsed.content) {
+      return parsed.content;
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function syncDBToCloud(dbData) {
+  // Sincroniza db.json em background para não atrasar a resposta ao usuário
+  cloudSaveFile('biaauth_db.json', JSON.stringify(dbData)).catch(() => {});
+}
+
+async function ensureDBLoaded(requiredDocId = null) {
+  const localDb = readDB();
+  const hasRequired = requiredDocId
+    ? localDb.documents.some((d) => d.id === requiredDocId)
+    : localDb.documents.length > 0;
+
+  if (initialCloudSyncDone && hasRequired) {
+    return localDb;
+  }
+
+  const cloudContent = await cloudLoadFile('biaauth_db.json');
+  initialCloudSyncDone = true;
+
+  if (cloudContent) {
+    try {
+      const cloudDb = JSON.parse(cloudContent);
+      if (cloudDb && Array.isArray(cloudDb.documents)) {
+        const mergedMap = new Map();
+        // Primeiro os da nuvem, depois mescla/atualiza com os locais
+        for (const doc of cloudDb.documents) {
+          mergedMap.set(doc.id, doc);
+        }
+        for (const doc of localDb.documents) {
+          const existing = mergedMap.get(doc.id);
+          if (!existing || (doc.signatures && doc.signatures.length >= (existing.signatures ? existing.signatures.length : 0))) {
+            mergedMap.set(doc.id, doc);
+          }
+        }
+        const mergedDb = { documents: Array.from(mergedMap.values()) };
+        fs.writeFileSync(DB_FILE, JSON.stringify(mergedDb, null, 2));
+        return mergedDb;
+      }
+    } catch (e) {}
+  }
+
+  return localDb;
+}
+
+async function ensurePdfOnDisk(localFilePath, cloudFileName, inlineBase64 = null) {
+  if (localFilePath && fs.existsSync(localFilePath)) {
+    return true;
+  }
+  if (!localFilePath) return false;
+
+  // 1) Tenta restaurar do Base64 embutido no registro do documento
+  if (inlineBase64) {
+    try {
+      fs.mkdirSync(path.dirname(localFilePath), { recursive: true });
+      fs.writeFileSync(localFilePath, Buffer.from(inlineBase64, 'base64'));
+      return true;
+    } catch (e) {}
+  }
+
+  // 2) Tenta restaurar do Google Drive via Google Apps Script
+  if (cloudFileName) {
+    const b64 = await cloudLoadFile(cloudFileName);
+    if (b64) {
+      try {
+        fs.mkdirSync(path.dirname(localFilePath), { recursive: true });
+        fs.writeFileSync(localFilePath, Buffer.from(b64, 'base64'));
+        return true;
+      } catch (e) {}
+    }
+  }
+
+  return false;
 }
 
 // Middlewares
@@ -163,7 +294,10 @@ function formatCPF(cpf) {
 
 // Gera um PDF assinado EXCLUSIVO e INDIVIDUAL para um único signatário, sem alterar o documento original
 async function buildIndividualSignedPdf(docRecord, sig) {
-  const origBytes = fs.readFileSync(docRecord.originalPath);
+  const origPath = docRecord.originalPath || path.join(UPLOADS_ORIG_DIR, `${docRecord.id}.pdf`);
+  docRecord.originalPath = origPath;
+  await ensurePdfOnDisk(origPath, `orig_${docRecord.id}.pdf.b64`, docRecord.originalPdfBase64);
+  const origBytes = fs.readFileSync(origPath);
   const pdfDoc = await PDFDocument.load(origBytes);
 
   const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
@@ -434,6 +568,11 @@ async function buildIndividualSignedPdf(docRecord, sig) {
   fs.writeFileSync(individualSignedPath, signedPdfBytes);
   sig.signedPath = individualSignedPath;
   sig.signedHash = computeFileHash(individualSignedPath);
+  const sigB64 = Buffer.from(signedPdfBytes).toString('base64');
+  if (sigB64.length <= 4 * 1024 * 1024) {
+    sig.signedPdfBase64 = sigB64;
+  }
+  cloudSaveFile(`sig_${docRecord.id}_${sig.id}.pdf.b64`, sigB64).catch(() => {});
   return individualSignedPath;
 }
 
@@ -715,8 +854,19 @@ function verifyOwnerToken(req) {
   }
 }
 
+// 0. Health Check & Keep-Alive (evita hibernação de 15 min no Render Free)
+app.get('/api/health', (req, res) => {
+  const db = readDB();
+  res.json({
+    ok: true,
+    uptime: Math.round(process.uptime()),
+    documentsCount: db.documents ? db.documents.length : 0,
+    timestamp: new Date().toISOString()
+  });
+});
+
 // 1. Listar documentos EXCLUSIVOS do proprietário autenticado via Google
-app.get('/api/documents', (req, res) => {
+app.get('/api/documents', async (req, res) => {
   const owner = verifyOwnerToken(req);
   if (!owner) {
     return res.status(401).json({
@@ -725,7 +875,7 @@ app.get('/api/documents', (req, res) => {
     });
   }
 
-  const db = readDB();
+  const db = await ensureDBLoaded();
   const list = db.documents
     .filter((d) => (d.ownerEmail || '').toLowerCase().trim() === owner.email.toLowerCase().trim())
     .slice()
@@ -737,19 +887,29 @@ app.get('/api/documents', (req, res) => {
       ownerEmail: d.ownerEmail,
       createdAt: d.createdAt,
       createdAtFormatted: d.createdAtFormatted,
-      signaturesCount: d.signatures.length,
-      signatures: d.signatures
+      signaturesCount: d.signatures ? d.signatures.length : 0,
+      signatures: (d.signatures || []).map((s) => ({
+        id: s.id,
+        authProvider: s.authProvider,
+        authAccount: s.authAccount,
+        fullName: s.fullName,
+        cpf: s.cpf,
+        email: s.email,
+        signedAt: s.signedAt,
+        signedAtFormatted: s.signedAtFormatted,
+        verificationCode: s.verificationCode
+      }))
     }));
   res.json({ documents: list });
 });
 
 // 1b. Excluir documento (apenas pelo proprietário autenticado dono do documento)
-app.delete('/api/documents/:id', (req, res) => {
+app.delete('/api/documents/:id', async (req, res) => {
   const owner = verifyOwnerToken(req);
   if (!owner) {
     return res.status(401).json({ error: 'Não autorizado.' });
   }
-  const db = readDB();
+  const db = await ensureDBLoaded(req.params.id);
   const idx = db.documents.findIndex(
     (d) => d.id === req.params.id && (d.ownerEmail || '').toLowerCase().trim() === owner.email.toLowerCase().trim()
   );
@@ -761,7 +921,7 @@ app.delete('/api/documents/:id', (req, res) => {
   res.json({ success: true });
 });
 
-// 2. Gerar um PDF de exemplo (requer proprietário logado ou dados válidos)
+// 2. Gerar um PDF de exemplo (requer proprietário logado)
 app.post('/api/documents/sample', async (req, res) => {
   try {
     const owner = verifyOwnerToken(req);
@@ -833,6 +993,7 @@ app.post('/api/documents/sample', async (req, res) => {
     fs.writeFileSync(origPath, pdfBytes);
     fs.copyFileSync(origPath, signedPath);
 
+    const origB64 = Buffer.from(pdfBytes).toString('base64');
     const origHash = computeFileHash(origPath);
     const now = new Date();
 
@@ -846,18 +1007,30 @@ app.post('/api/documents/sample', async (req, res) => {
       signedPath: signedPath,
       originalHash: origHash,
       signedHash: origHash,
+      originalPdfBase64: origB64,
+      neverExpires: true,
       createdAt: now.toISOString(),
       createdAtFormatted: now.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }),
       signatures: []
     };
 
-    const db = readDB();
+    cloudSaveFile(`orig_${docId}.pdf.b64`, origB64).catch(() => {});
+
+    const db = await ensureDBLoaded();
     db.documents.push(newDoc);
     writeDB(db);
 
     res.json({
       success: true,
-      document: newDoc,
+      document: {
+        id: newDoc.id,
+        title: newDoc.title,
+        ownerName: newDoc.ownerName,
+        ownerEmail: newDoc.ownerEmail,
+        createdAt: newDoc.createdAt,
+        createdAtFormatted: newDoc.createdAtFormatted,
+        signatures: []
+      },
       shareUrl: `${req.protocol}://${req.get('host')}/assinar/${docId}`
     });
   } catch (err) {
@@ -866,8 +1039,8 @@ app.post('/api/documents/sample', async (req, res) => {
   }
 });
 
-// 3. Upload de PDF pelo Proprietário Autenticado
-app.post('/api/documents', upload.single('pdfFile'), (req, res) => {
+// 3. Upload de PDF pelo Proprietário Autenticado (Sem Expiração!)
+app.post('/api/documents', upload.single('pdfFile'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'Por favor, selecione um arquivo PDF válido.' });
@@ -888,6 +1061,8 @@ app.post('/api/documents', upload.single('pdfFile'), (req, res) => {
 
     fs.copyFileSync(origPath, signedPath);
 
+    const origBuffer = fs.readFileSync(origPath);
+    const origB64 = origBuffer.toString('base64');
     const origHash = computeFileHash(origPath);
     const now = new Date();
     const cleanTitle = (title && title.trim()) || req.file.originalname.replace(/\.pdf$/i, '');
@@ -902,18 +1077,31 @@ app.post('/api/documents', upload.single('pdfFile'), (req, res) => {
       signedPath: signedPath,
       originalHash: origHash,
       signedHash: origHash,
+      // Armazena o Base64 embutido (para arquivos de até 6MB) + salva arquivo separado no Google Drive
+      originalPdfBase64: origBuffer.length <= 6 * 1024 * 1024 ? origB64 : null,
+      neverExpires: true,
       createdAt: now.toISOString(),
       createdAtFormatted: now.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }),
       signatures: []
     };
 
-    const db = readDB();
+    cloudSaveFile(`orig_${docId}.pdf.b64`, origB64).catch(() => {});
+
+    const db = await ensureDBLoaded();
     db.documents.push(newDoc);
     writeDB(db);
 
     res.json({
       success: true,
-      document: newDoc,
+      document: {
+        id: newDoc.id,
+        title: newDoc.title,
+        ownerName: newDoc.ownerName,
+        ownerEmail: newDoc.ownerEmail,
+        createdAt: newDoc.createdAt,
+        createdAtFormatted: newDoc.createdAtFormatted,
+        signatures: []
+      },
       shareUrl: `${req.protocol}://${req.get('host')}/assinar/${docId}`
     });
   } catch (err) {
@@ -927,9 +1115,9 @@ app.get('/assinar/:id', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'assinar.html'));
 });
 
-// 4. Obter detalhes públicos de um documento pelo ID (preserva sigilo das assinaturas de terceiros!)
-app.get('/api/documents/:id', (req, res) => {
-  const db = readDB();
+// 4. Obter detalhes públicos de um documento pelo ID (Link Permanente — Nunca Expira!)
+app.get('/api/documents/:id', async (req, res) => {
+  const db = await ensureDBLoaded(req.params.id);
   const doc = db.documents.find((d) => d.id === req.params.id);
   if (!doc) {
     return res.status(404).json({ error: 'Documento não encontrado.' });
@@ -947,31 +1135,33 @@ app.get('/api/documents/:id', (req, res) => {
       originalFileName: doc.originalFileName,
       originalHash: doc.originalHash,
       signedHash: doc.signedHash,
+      neverExpires: true,
       createdAt: doc.createdAt,
       createdAtFormatted: doc.createdAtFormatted,
-      signaturesCount: doc.signatures.length,
+      signaturesCount: doc.signatures ? doc.signatures.length : 0,
       // Só retorna a lista de assinaturas para o proprietário autenticado!
       signatures: isOwner ? doc.signatures : []
     }
   });
 });
 
-// 5. Visualizar / Baixar o PDF
-// - Documento original em branco: público para quem tem o link de assinatura
-// - Documento assinado (?sigId=...): RESTRITO ao proprietário logado (via token) ou ao próprio signatário (via key)
-app.get('/api/documents/:id/pdf', (req, res) => {
-  const db = readDB();
+// 5. Visualizar / Baixar o PDF (Restaura automaticamente da nuvem/Base64 se o Render tiver reiniciado!)
+app.get('/api/documents/:id/pdf', async (req, res) => {
+  const db = await ensureDBLoaded(req.params.id);
   const doc = db.documents.find((d) => d.id === req.params.id);
   if (!doc) {
     return res.status(404).send('Documento não encontrado.');
   }
 
+  const defaultOrigPath = path.join(UPLOADS_ORIG_DIR, `${doc.id}.pdf`);
+  doc.originalPath = doc.originalPath || defaultOrigPath;
+
   let targetPath = doc.originalPath;
   let suffix = '';
 
   if (req.query.sigId) {
-    const sig = doc.signatures.find((s) => s.id === req.query.sigId);
-    if (!sig || !sig.signedPath || !fs.existsSync(sig.signedPath)) {
+    const sig = (doc.signatures || []).find((s) => s.id === req.query.sigId);
+    if (!sig) {
       return res.status(404).send('Assinatura não encontrada.');
     }
 
@@ -983,9 +1173,23 @@ app.get('/api/documents/:id/pdf', (req, res) => {
       return res.status(403).send('Acesso restrito: Somente o proprietário autenticado ou o signatário podem acessar este documento assinado.');
     }
 
-    targetPath = sig.signedPath;
+    const sigLocalPath = sig.signedPath || path.join(UPLOADS_SIGNED_DIR, `${doc.id}_${sig.id}.pdf`);
+    sig.signedPath = sigLocalPath;
+    await ensurePdfOnDisk(sigLocalPath, `sig_${doc.id}_${sig.id}.pdf.b64`, sig.signedPdfBase64);
+
+    // Se mesmo assim o arquivo assinado não estava salvo, reconstrói na hora a partir do original!
+    if (!fs.existsSync(sigLocalPath)) {
+      await ensurePdfOnDisk(doc.originalPath, `orig_${doc.id}.pdf.b64`, doc.originalPdfBase64);
+      if (fs.existsSync(doc.originalPath)) {
+        await buildIndividualSignedPdf(doc, sig);
+      }
+    }
+
+    targetPath = sigLocalPath;
     const safeSigner = sig.fullName.replace(/[^a-zA-Z0-9_-]/g, '_');
     suffix = `_Assinado_${safeSigner}`;
+  } else {
+    await ensurePdfOnDisk(doc.originalPath, `orig_${doc.id}.pdf.b64`, doc.originalPdfBase64);
   }
 
   if (!fs.existsSync(targetPath)) {
@@ -1003,10 +1207,10 @@ app.get('/api/documents/:id/pdf', (req, res) => {
   fs.createReadStream(targetPath).pipe(res);
 });
 
-// 6. Assinar o Documento (Processo Único e Individual)
+// 6. Assinar o Documento (Processo Permanente — Pode ser assinado ilimitadas vezes por quantos usuários quiserem!)
 app.post('/api/documents/:id/sign', async (req, res) => {
   try {
-    const db = readDB();
+    const db = await ensureDBLoaded(req.params.id);
     const doc = db.documents.find((d) => d.id === req.params.id);
     if (!doc) {
       return res.status(404).json({ error: 'Documento não encontrado.' });
@@ -1080,12 +1284,15 @@ app.post('/api/documents/:id/sign', async (req, res) => {
       signatureImage: signatureImage || null
     };
 
-    // Gera um PDF assinado EXCLUSIVO para este signatário (o documento original permanece intacto!)
+    // Gera um PDF assinado EXCLUSIVO para este signatário (o documento original permanece intacto para os próximos!)
     await buildIndividualSignedPdf(doc, signatureRecord);
 
+    if (!Array.isArray(doc.signatures)) {
+      doc.signatures = [];
+    }
     doc.signatures.push(signatureRecord);
 
-    // Salva no banco
+    // Salva no banco local e sincroniza com o Google Drive permanente
     writeDB(db);
 
     // Dispara OBRIGATORIAMENTE os e-mails com o PDF individual para o proprietário cadastrado e para o signatário
@@ -1093,7 +1300,14 @@ app.post('/api/documents/:id/sign', async (req, res) => {
 
     res.json({
       success: true,
-      signature: signatureRecord,
+      signature: {
+        id: signatureRecord.id,
+        fullName: signatureRecord.fullName,
+        cpf: signatureRecord.cpf,
+        email: signatureRecord.email,
+        signedAtFormatted: signatureRecord.signedAtFormatted,
+        verificationCode: signatureRecord.verificationCode
+      },
       emailResults,
       downloadUrl: `/api/documents/${doc.id}/pdf?sigId=${signatureRecord.id}&key=${accessKey}&download=1`,
       viewSignedUrl: `/api/documents/${doc.id}/pdf?sigId=${signatureRecord.id}&key=${accessKey}`
@@ -1242,10 +1456,20 @@ app.post('/api/settings/test-email', async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`=====================================================`);
-  console.log(`  BiaAuth - Plataforma de Assinatura Digital Gratuita`);
+app.listen(PORT, async () => {
+  console.log('=====================================================');
+  console.log('  BiaAuth - Plataforma de Assinatura Digital Gratuita');
   console.log(`  Servidor rodando em: http://localhost:${PORT}`);
-  console.log(`=====================================================`);
-});
+  console.log('=====================================================');
 
+  // Restaura documentos permanentes da nuvem ao iniciar o servidor
+  try {
+    await ensureDBLoaded();
+  } catch (e) {}
+
+  // Auto-Keep-Alive a cada 10 minutos para evitar hibernação do Render Free (que ocorria após 15 min)
+  const externalUrl = process.env.RENDER_EXTERNAL_URL || 'https://biaauth.onrender.com';
+  setInterval(() => {
+    fetch(`${externalUrl}/api/health`).catch(() => {});
+  }, 10 * 60 * 1000);
+});

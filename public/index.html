@@ -718,9 +718,12 @@
             <div class="p-4 rounded-xl border border-slate-200 hover:border-blue-300 transition bg-slate-50/50">
               <div class="flex items-start justify-between gap-2">
                 <div class="min-w-0">
-                  <h4 class="font-bold text-sm text-slate-900 truncate" title="${doc.title}">${doc.title}</h4>
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    <h4 class="font-bold text-sm text-slate-900 truncate" title="${doc.title}">${doc.title}</h4>
+                    <span class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">♾️ Permanente • Não Expira</span>
+                  </div>
                   <p class="text-xs text-slate-500 mt-0.5">Proprietário: ${doc.ownerName} (${doc.ownerEmail})</p>
-                  <p class="text-[11px] text-slate-400">${doc.createdAtFormatted}</p>
+                  <p class="text-[11px] text-slate-400">${doc.createdAtFormatted} • Assinaturas ilimitadas</p>
                 </div>
                 <span class="text-xs font-semibold px-2.5 py-1 rounded-full border shrink-0 ${badgeClass}">
                   ${badgeText}
@@ -770,20 +773,50 @@
       const code = `function doPost(e) {
   try {
     var dados = JSON.parse(e.postData.contents);
-    var pdfBlob = Utilities.newBlob(Utilities.base64Decode(dados.pdfBase64), 'application/pdf', dados.fileName);
-    MailApp.sendEmail({
-      to: dados.to,
-      subject: dados.subject,
-      htmlBody: dados.htmlBody,
-      attachments: [pdfBlob]
-    });
-    return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
+    var action = dados.action || 'send_email';
+
+    // 1. Disparo de E-mails com PDF assinado em anexo
+    if (action === 'send_email') {
+      var pdfBlob = Utilities.newBlob(Utilities.base64Decode(dados.pdfBase64), 'application/pdf', dados.fileName);
+      MailApp.sendEmail({
+        to: dados.to,
+        subject: dados.subject,
+        htmlBody: dados.htmlBody,
+        attachments: [pdfBlob]
+      });
+      return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // 2. Armazenamento Permanente no Google Drive (para nunca expirar documentos no Render)
+    var folders = DriveApp.getFoldersByName('BiaAuth_Banco_Permanente');
+    var folder = folders.hasNext() ? folders.next() : DriveApp.createFolder('BiaAuth_Banco_Permanente');
+
+    if (action === 'save_file') {
+      var files = folder.getFilesByName(dados.name);
+      if (files.hasNext()) {
+        files.next().setContent(dados.content);
+      } else {
+        folder.createFile(dados.name, dados.content, MimeType.PLAIN_TEXT);
+      }
+      return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    if (action === 'load_file') {
+      var files = folder.getFilesByName(dados.name);
+      if (!files.hasNext()) {
+        return ContentService.createTextOutput(JSON.stringify({ ok: false, notFound: true })).setMimeType(ContentService.MimeType.JSON);
+      }
+      var content = files.next().getBlob().getDataAsString();
+      return ContentService.createTextOutput(JSON.stringify({ ok: true, content: content })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Acao desconhecida' })).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService.createTextOutput(JSON.stringify({ ok: false, error: err.toString() })).setMimeType(ContentService.MimeType.JSON);
   }
 }`;
       navigator.clipboard.writeText(code);
-      alert('Código do Google Apps Script copiado!');
+      alert('Código do Google Apps Script (E-mail + Armazenamento Permanente no Drive) copiado!');
     }
 
     async function sendTestEmailNow() {
