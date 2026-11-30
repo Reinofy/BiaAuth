@@ -1467,9 +1467,11 @@ app.listen(PORT, async () => {
     await ensureDBLoaded();
   } catch (e) {}
 
-  // Auto-Keep-Alive a cada 10 minutos para evitar hibernação do Render Free (que ocorria após 15 min)
+  // Auto-Keep-Alive a cada 4 minutos para evitar hibernação do Render Free (que ocorria após 15 min)
   const externalUrl = process.env.RENDER_EXTERNAL_URL || 'https://biaauth.onrender.com';
   setInterval(() => {
-    fetch(`${externalUrl}/api/health`).catch(() => {});
-  }, 10 * 60 * 1000);
+    fetch(`${externalUrl}/api/health`, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (BiaAuth-KeepAlive/1.0)' }
+    }).catch(() => {});
+  }, 4 * 60 * 1000);
 });
