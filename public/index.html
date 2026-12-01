@@ -787,27 +787,33 @@
       return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
     }
 
-    // 2. Armazenamento Permanente no Google Drive (para nunca expirar documentos no Render)
-    var folders = DriveApp.getFoldersByName('BiaAuth_Banco_Permanente');
-    var folder = folders.hasNext() ? folders.next() : DriveApp.createFolder('BiaAuth_Banco_Permanente');
+    // 2. Banco Permanente Interno do Google Script (Nao exige permissao extra!)
+    var props = PropertiesService.getScriptProperties();
 
     if (action === 'save_file') {
-      var files = folder.getFilesByName(dados.name);
-      if (files.hasNext()) {
-        files.next().setContent(dados.content);
-      } else {
-        folder.createFile(dados.name, dados.content, MimeType.PLAIN_TEXT);
+      var str = String(dados.content || '');
+      var chunkSize = 8000;
+      var totalChunks = Math.ceil(str.length / chunkSize);
+      if (str.length <= 450000) {
+        for (var i = 0; i < totalChunks; i++) {
+          props.setProperty('p_' + dados.name + '_' + i, str.substr(i * chunkSize, chunkSize));
+        }
+        props.setProperty('p_' + dados.name + '_count', String(totalChunks));
       }
       return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
     }
 
     if (action === 'load_file') {
-      var files = folder.getFilesByName(dados.name);
-      if (!files.hasNext()) {
-        return ContentService.createTextOutput(JSON.stringify({ ok: false, notFound: true })).setMimeType(ContentService.MimeType.JSON);
+      var countStr = props.getProperty('p_' + dados.name + '_count');
+      if (countStr) {
+        var count = parseInt(countStr, 10);
+        var parts = [];
+        for (var j = 0; j < count; j++) {
+          parts.push(props.getProperty('p_' + dados.name + '_' + j) || '');
+        }
+        return ContentService.createTextOutput(JSON.stringify({ ok: true, content: parts.join('') })).setMimeType(ContentService.MimeType.JSON);
       }
-      var content = files.next().getBlob().getDataAsString();
-      return ContentService.createTextOutput(JSON.stringify({ ok: true, content: content })).setMimeType(ContentService.MimeType.JSON);
+      return ContentService.createTextOutput(JSON.stringify({ ok: false, notFound: true })).setMimeType(ContentService.MimeType.JSON);
     }
 
     return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Acao desconhecida' })).setMimeType(ContentService.MimeType.JSON);
@@ -816,7 +822,7 @@
   }
 }`;
       navigator.clipboard.writeText(code);
-      alert('Código do Google Apps Script (E-mail + Armazenamento Permanente no Drive) copiado!');
+      alert('Código do Google Apps Script (E-mail + Banco Permanente) copiado!');
     }
 
     async function sendTestEmailNow() {
